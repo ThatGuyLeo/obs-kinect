@@ -83,7 +83,7 @@ jobs:
       if: steps.obs-cache.outputs.cache-hit != 'true'
       working-directory: ${{ github.workspace }}/obs-studio
       run: |
-        cmake --preset "${{ env.CMAKE_PRESET }}" -DENABLE_FRONTEND=OFF -DENABLE_SCRIPTING=OFF -DENABLE_CORE_MODULES=OFF
+        cmake --preset "${{ env.CMAKE_PRESET }}" -DENABLE_FRONTEND=OFF -DENABLE_SCRIPTING=OFF -DENABLE_CORE_MODULES=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF
         cmake --build build_x64 -t libobs --config "${{ steps.cmake_target.outputs.value }}"
 
     # Prepare environment
