@@ -23,11 +23,28 @@
 #include <mutex>
 #include <sstream>
 
-KinectFreenectDevice::KinectFreenectDevice(freenect_device* device, const char* serial) :
-m_device(device)
+KinectFreenectDevice::KinectFreenectDevice(freenect_device* device, const char* serial, bool hasTilt) :
+m_device(device),
+m_tiltAngle(0),
+m_tiltUpdated(false),
+m_hasTilt(hasTilt)
 {
 	SetSupportedSources(Source_Color | Source_Depth | Source_ColorMappedDepth | Source_Infrared);
 	SetUniqueName("Kinect " + std::string(serial));
+
+	if (m_hasTilt)
+	{
+		// Same combinator as the Kinect SDK 1.x backend: the last non-zero value wins
+		RegisterIntParameter("freenect_camera_elevation", 0, [](long long a, long long b)
+		{
+			if (b == 0)
+				return a;
+
+			return b;
+		});
+	}
+
+	infolog("Kinect %s opened (tilt motor control %s)", serial, (m_hasTilt) ? "available" : "unavailable");
 }
 
 KinectFreenectDevice::~KinectFreenectDevice()
@@ -35,6 +52,31 @@ KinectFreenectDevice::~KinectFreenectDevice()
 	StopCapture(); //< Ensure thread has joined before closing the device
 
 	freenect_close_device(m_device);
+}
+
+obs_properties_t* KinectFreenectDevice::CreateProperties() const
+{
+	if (!m_hasTilt)
+		return nullptr;
+
+	obs_properties_t* props = obs_properties_create();
+
+	// Kinect SDK 1.x limits (NUI_CAMERA_ELEVATION_MINIMUM/MAXIMUM), libfreenect accepts up to 31 but the motor doesn't physically go that far
+	obs_property_t* p = obs_properties_add_int_slider(props, "freenect_camera_elevation", Translate("ObsKinectV1.CameraElevation"), -27, 27, 1);
+	obs_property_int_set_suffix(p, "\xC2\xB0");
+
+	return props;
+}
+
+void KinectFreenectDevice::HandleIntParameterUpdate(const std::string& parameterName, long long value)
+{
+	if (parameterName == "freenect_camera_elevation")
+	{
+		m_tiltAngle.store(value, std::memory_order_relaxed);
+		m_tiltUpdated.store(true, std::memory_order_release);
+	}
+	else
+		errorlog("unhandled parameter %s", parameterName.c_str());
 }
 
 void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m, std::exception_ptr& error)
@@ -165,6 +207,14 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 
 	while (IsRunning())
 	{
+		if (m_hasTilt && m_tiltUpdated.exchange(false, std::memory_order_acquire))
+		{
+			long long angle = m_tiltAngle.load(std::memory_order_relaxed);
+			infolog("setting elevation angle to %d", int(angle));
+			if (freenect_set_tilt_degs(m_device, double(angle)) < 0)
+				warnlog("failed to change Kinect elevation");
+		}
+
 		if (auto sourceFlagUpdate = GetSourceFlagsUpdate())
 		{
 			SourceFlags enabledSources = sourceFlagUpdate.value();

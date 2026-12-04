@@ -52,7 +52,7 @@ m_contextThreadRunning(true)
 	freenect_set_log_level(m_context, logLevel);
 	freenect_set_log_callback(m_context, &ErrorCallback);
 
-	// we're not supporting audio for now
+	// subdevices are selected for each device opening (see Refresh)
 	freenect_select_subdevices(m_context, static_cast<freenect_device_flags>(FREENECT_DEVICE_MOTOR | FREENECT_DEVICE_CAMERA));
 
 	m_contextThread = std::thread([this]()
@@ -98,9 +98,37 @@ std::vector<std::unique_ptr<KinectDevice>> KinectFreenectPlugin::Refresh() const
 	{
 		try
 		{
-			freenect_device* device;
-			if (freenect_open_device_by_camera_serial(m_context, &device, attributes->camera_serial) == 0)
-				devices.emplace_back(std::make_unique<KinectFreenectDevice>(device, attributes->camera_serial));
+			// Kinect 1414 tilts through its motor subdevice, while Kinect 1473 and Kinect for Windows tilt through their audio subdevice.
+			// The audio (and motor) subdevices may not be usable (no libusbK/WinUSB driver, or audio firmware not loaded),
+			// so try with them first and fallback to camera only, to keep video working in every case.
+			constexpr freenect_device_flags attempts[] = {
+				static_cast<freenect_device_flags>(FREENECT_DEVICE_CAMERA | FREENECT_DEVICE_MOTOR | FREENECT_DEVICE_AUDIO),
+				static_cast<freenect_device_flags>(FREENECT_DEVICE_CAMERA | FREENECT_DEVICE_MOTOR),
+				FREENECT_DEVICE_CAMERA
+			};
+
+			freenect_device* device = nullptr;
+			freenect_device_flags openedFlags = FREENECT_DEVICE_CAMERA;
+			for (freenect_device_flags flags : attempts)
+			{
+				freenect_select_subdevices(m_context, flags);
+				if (freenect_open_device_by_camera_serial(m_context, &device, attributes->camera_serial) == 0)
+				{
+					openedFlags = flags;
+					break;
+				}
+
+				device = nullptr;
+				infolog("could not open Kinect #%d with subdevices %d, retrying with fewer subdevices", i, int(flags));
+			}
+
+			if (device)
+			{
+				// freenect_update_tilt_state returns 0 when no tilt control is available (e.g. motor subdevice was dropped for non-1414 Kinects)
+				bool hasTilt = (openedFlags & FREENECT_DEVICE_AUDIO) || freenect_update_tilt_state(device) > 0;
+
+				devices.emplace_back(std::make_unique<KinectFreenectDevice>(device, attributes->camera_serial, hasTilt));
+			}
 			else
 				warnlog("failed to open Kinect #%d", i);
 		}

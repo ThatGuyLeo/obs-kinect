@@ -23,14 +23,18 @@
 #include "FreenectHelper.hpp"
 #include <obs-kinect-core/KinectDevice.hpp>
 #include <libfreenect/libfreenect.h>
+#include <atomic>
 
 class KinectFreenectDevice final : public KinectDevice
 {
 	public:
-		KinectFreenectDevice(freenect_device* device, const char* serial);
+		KinectFreenectDevice(freenect_device* device, const char* serial, bool hasTilt);
 		~KinectFreenectDevice();
 
+		obs_properties_t* CreateProperties() const override;
+
 	private:
+		void HandleIntParameterUpdate(const std::string& parameterName, long long value) override;
 		void ThreadFunc(std::condition_variable& cv, std::mutex& m, std::exception_ptr& exceptionPtr) override;
 
 		/*static ColorFrameData RetrieveColorFrame(const libfreenect2::Frame* frame);
@@ -39,6 +43,9 @@ class KinectFreenectDevice final : public KinectDevice
 
 		freenect_context* m_context;
 		freenect_device* m_device;
+		std::atomic<long long> m_tiltAngle;
+		std::atomic_bool m_tiltUpdated;
+		bool m_hasTilt;
 };
 
 #endif
