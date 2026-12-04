@@ -18,6 +18,7 @@
 #include "FreenectDevice.hpp"
 #include <obs-kinect-core/ThreadName.hpp>
 #include <libfreenect/libfreenect_registration.h>
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <sstream>
@@ -25,7 +26,7 @@
 KinectFreenectDevice::KinectFreenectDevice(freenect_device* device, const char* serial) :
 m_device(device)
 {
-	SetSupportedSources(Source_Color | Source_Depth | Source_ColorMappedDepth);
+	SetSupportedSources(Source_Color | Source_Depth | Source_ColorMappedDepth | Source_Infrared);
 	SetUniqueName("Kinect " + std::string(serial));
 }
 
@@ -40,29 +41,46 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 {
 	os_set_thread_name("KinectDeviceFreenect");
 
-	freenect_frame_mode currentColorMode;
-	currentColorMode.is_valid = 0;
+	struct FreenectUserdata
+	{
+		std::mutex depthMutex;
+		std::mutex videoMutex;
+		std::uint32_t depthTimestamp = 0;
+		std::uint32_t videoTimestamp = 0;
+		std::vector<std::uint16_t> depthBackBuffer;
+		std::vector<std::uint16_t> depthFrontBuffer;
+		std::vector<std::uint8_t> videoBackBuffer;
+		std::vector<std::uint8_t> videoFrontBuffer;
+	};
 
+	FreenectUserdata ud;
+
+	freenect_frame_mode colorMode;
+	freenect_frame_mode irMode;
+	freenect_frame_mode currentVideoMode;
 	freenect_frame_mode currentDepthMode;
-	currentDepthMode.is_valid = 0;
 
 	try
 	{
-		freenect_frame_mode colorMode = freenect_find_video_mode(FREENECT_RESOLUTION_MEDIUM, FREENECT_VIDEO_RGB);
+		colorMode = freenect_find_video_mode(FREENECT_RESOLUTION_MEDIUM, FREENECT_VIDEO_RGB);
 		if (!colorMode.is_valid)
 			throw std::runtime_error("failed to find a valid color mode");
+
+		irMode = freenect_find_video_mode(FREENECT_RESOLUTION_MEDIUM, FREENECT_VIDEO_IR_10BIT);
+		if (!irMode.is_valid)
+			throw std::runtime_error("failed to find a valid infrared mode");
 
 		if (freenect_set_video_mode(m_device, colorMode) < 0)
 			throw std::runtime_error("failed to set video mode");
 
-		currentColorMode = colorMode;
+		currentVideoMode = colorMode;
 
-		freenect_frame_mode depthMode = freenect_find_depth_mode(FREENECT_RESOLUTION_MEDIUM, FREENECT_DEPTH_11BIT_PACKED);
+		currentDepthMode = freenect_find_depth_mode(FREENECT_RESOLUTION_MEDIUM, FREENECT_DEPTH_11BIT_PACKED);
+		if (!currentDepthMode.is_valid)
+			throw std::runtime_error("failed to find a valid depth mode");
 
-		if (freenect_set_depth_mode(m_device, depthMode) < 0)
-			throw std::runtime_error("failed to set video mode");
-
-		currentDepthMode = depthMode;
+		if (freenect_set_depth_mode(m_device, currentDepthMode) < 0)
+			throw std::runtime_error("failed to set depth mode");
 	}
 	catch (const std::exception&)
 	{
@@ -77,37 +95,21 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 	if (error)
 		return;
 
-	if (freenect_start_video(m_device) != 0)
-		errorlog("failed to start video");
-
-	if (freenect_start_depth(m_device) != 0)
-		errorlog("failed to start depth");
-
-	struct FreenectUserdata
-	{
-		std::mutex depthMutex;
-		std::mutex videoMutex;
-		std::uint32_t depthTimestamp = 0;
-		std::uint32_t videoTimestamp = 0;
-		std::vector<std::uint16_t> depthBackBuffer;
-		std::vector<std::uint16_t> depthFrontBuffer;
-		std::vector<std::uint8_t> videoBackBuffer;
-		std::vector<std::uint8_t> videoFrontBuffer;
-
-	};
-
-	FreenectUserdata ud;
+	// Buffers, userdata and callbacks must all be in place *before* streams are started,
+	// otherwise the first callbacks can run with a stale userdata pointer (left over from a previous capture) and crash
 	ud.depthBackBuffer.resize(currentDepthMode.bytes);
 	ud.depthFrontBuffer.resize(currentDepthMode.bytes);
-	ud.videoBackBuffer.resize(currentColorMode.bytes);
-	ud.videoFrontBuffer.resize(currentColorMode.bytes);
+	ud.videoBackBuffer.resize(currentVideoMode.bytes);
+	ud.videoFrontBuffer.resize(currentVideoMode.bytes);
 
 	freenect_set_user(m_device, &ud);
-	
+
 	freenect_set_depth_buffer(m_device, ud.depthBackBuffer.data());
 	freenect_set_depth_callback(m_device, [](freenect_device* device, void* /*depth*/, uint32_t timestamp)
 	{
 		FreenectUserdata* userdata = static_cast<FreenectUserdata*>(freenect_get_user(device));
+		if (!userdata)
+			return;
 
 		std::scoped_lock lock(userdata->depthMutex);
 		userdata->depthTimestamp = timestamp;
@@ -117,9 +119,11 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 	});
 
 	freenect_set_video_buffer(m_device, ud.videoBackBuffer.data());
-	freenect_set_video_callback(m_device, [](freenect_device* device, void* /*rgb*/, uint32_t timestamp)
+	freenect_set_video_callback(m_device, [](freenect_device* device, void* /*video*/, uint32_t timestamp)
 	{
 		FreenectUserdata* userdata = static_cast<FreenectUserdata*>(freenect_get_user(device));
+		if (!userdata)
+			return;
 
 		std::scoped_lock lock(userdata->videoMutex);
 		userdata->videoTimestamp = timestamp;
@@ -128,43 +132,109 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 		freenect_set_video_buffer(device, userdata->videoBackBuffer.data());
 	});
 
+	if (freenect_start_video(m_device) != 0)
+		errorlog("failed to start video");
+
+	if (freenect_start_depth(m_device) != 0)
+		errorlog("failed to start depth");
+
+	// Kinect v1 cannot output color and infrared at the same time, switch the video stream when needed
+	auto SwitchVideoMode = [&](const freenect_frame_mode& newMode)
+	{
+		if (freenect_stop_video(m_device) != 0)
+			errorlog("failed to stop video");
+
+		{
+			std::scoped_lock lock(ud.videoMutex);
+
+			if (freenect_set_video_mode(m_device, newMode) < 0)
+				errorlog("failed to set video mode");
+			else
+				currentVideoMode = newMode;
+
+			ud.videoBackBuffer.assign(currentVideoMode.bytes, 0);
+			ud.videoFrontBuffer.assign(currentVideoMode.bytes, 0);
+			freenect_set_video_buffer(m_device, ud.videoBackBuffer.data());
+		}
+
+		if (freenect_start_video(m_device) != 0)
+			errorlog("failed to start video");
+	};
+
+	bool infraredMode = false;
+
 	while (IsRunning())
 	{
+		if (auto sourceFlagUpdate = GetSourceFlagsUpdate())
+		{
+			SourceFlags enabledSources = sourceFlagUpdate.value();
+
+			// Infrared is only used when color isn't needed (color takes priority, as the hardware can't do both)
+			bool wantInfrared = (enabledSources & Source_Infrared) && !(enabledSources & Source_Color);
+			if (wantInfrared != infraredMode)
+			{
+				infolog("switching video stream to %s", (wantInfrared) ? "infrared" : "color");
+				SwitchVideoMode((wantInfrared) ? irMode : colorMode);
+				infraredMode = wantInfrared;
+			}
+		}
+
 		KinectFramePtr framePtr = std::make_shared<KinectFrame>();
 
-		// Video
+		// Video (color or infrared)
 		{
 			std::scoped_lock lock(ud.videoMutex);
 
 			const std::uint8_t* frameMem = ud.videoFrontBuffer.data();
-			if (!frameMem)
-				continue;
-
-			ColorFrameData& frameData = framePtr->colorFrame.emplace();
-			frameData.width = currentColorMode.width;
-			frameData.height = currentColorMode.height;
-
-			// Convert to RGBA
-			std::size_t memSize = frameData.width * frameData.height * 4;
-			frameData.memory.resize(memSize);
-			std::uint8_t* memPtr = frameData.memory.data();
-
-			for (std::size_t y = 0; y < frameData.height; ++y)
+			if (frameMem && ud.videoFrontBuffer.size() >= static_cast<std::size_t>(currentVideoMode.bytes))
 			{
-				for (std::size_t x = 0; x < frameData.width; ++x)
+				if (infraredMode)
 				{
-					*memPtr++ = frameMem[0];
-					*memPtr++ = frameMem[1];
-					*memPtr++ = frameMem[2];
-					*memPtr++ = 0xFF;
+					InfraredFrameData& frameData = framePtr->infraredFrame.emplace();
+					frameData.width = currentVideoMode.width;
+					frameData.height = currentVideoMode.height;
 
-					frameMem += 3;
+					// 10 bits infrared to R16 (same scale as Kinect SDK 1.x, where data is in the 10 most significant bits)
+					std::size_t pixelCount = std::size_t(frameData.width) * frameData.height;
+					frameData.memory.resize(pixelCount * 2);
+
+					const std::uint16_t* irPtr = reinterpret_cast<const std::uint16_t*>(frameMem);
+					std::uint16_t* outPtr = reinterpret_cast<std::uint16_t*>(frameData.memory.data());
+					for (std::size_t i = 0; i < pixelCount; ++i)
+						outPtr[i] = static_cast<std::uint16_t>(std::min<std::uint16_t>(irPtr[i], 1023) << 6);
+
+					frameData.ptr.reset(outPtr);
+					frameData.pitch = static_cast<std::uint32_t>(frameData.width * 2);
+				}
+				else
+				{
+					ColorFrameData& frameData = framePtr->colorFrame.emplace();
+					frameData.width = currentVideoMode.width;
+					frameData.height = currentVideoMode.height;
+
+					// Convert to RGBA
+					std::size_t memSize = std::size_t(frameData.width) * frameData.height * 4;
+					frameData.memory.resize(memSize);
+					std::uint8_t* memPtr = frameData.memory.data();
+
+					for (std::size_t y = 0; y < frameData.height; ++y)
+					{
+						for (std::size_t x = 0; x < frameData.width; ++x)
+						{
+							*memPtr++ = frameMem[0];
+							*memPtr++ = frameMem[1];
+							*memPtr++ = frameMem[2];
+							*memPtr++ = 0xFF;
+
+							frameMem += 3;
+						}
+					}
+
+					frameData.ptr.reset(frameData.memory.data());
+					frameData.pitch = static_cast<std::uint32_t>(frameData.width * 4);
+					frameData.format = GS_RGBA;
 				}
 			}
-
-			frameData.ptr.reset(frameData.memory.data());
-			frameData.pitch = static_cast<std::uint32_t>(frameData.width * 4);
-			frameData.format = GS_RGBA;
 		}
 
 		// Depth (and color mapped depth)
@@ -172,37 +242,37 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 			std::scoped_lock lock(ud.depthMutex);
 
 			std::uint16_t* frameMem = ud.depthFrontBuffer.data();
-			if (!frameMem)
-				continue;
-
-			// Depth
+			if (frameMem)
 			{
-				DepthFrameData& frameData = framePtr->depthFrame.emplace();
-				frameData.width = currentDepthMode.width;
-				frameData.height = currentDepthMode.height;
+				// Depth
+				{
+					DepthFrameData& frameData = framePtr->depthFrame.emplace();
+					frameData.width = currentDepthMode.width;
+					frameData.height = currentDepthMode.height;
 
-				// Copy it to buffer memory
-				std::size_t memSize = frameData.width * frameData.height * 2;
-				frameData.memory.resize(memSize);
-				freenect_convert_packed_to_16bit(reinterpret_cast<std::uint8_t*>(frameMem), reinterpret_cast<std::uint16_t*>(frameData.memory.data()), 11, frameData.width*frameData.height);
+					// Copy it to buffer memory
+					std::size_t memSize = std::size_t(frameData.width) * frameData.height * 2;
+					frameData.memory.resize(memSize);
+					freenect_convert_packed_to_16bit(reinterpret_cast<std::uint8_t*>(frameMem), reinterpret_cast<std::uint16_t*>(frameData.memory.data()), 11, frameData.width*frameData.height);
 
-				frameData.ptr.reset(reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
-				frameData.pitch = static_cast<std::uint32_t>(frameData.width * 2);
-			}
+					frameData.ptr.reset(reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
+					frameData.pitch = static_cast<std::uint32_t>(frameData.width * 2);
+				}
 
-			// Color-mapped depth
-			{
-				DepthFrameData& frameData = framePtr->colorMappedDepthFrame.emplace();
-				frameData.width = currentDepthMode.width;
-				frameData.height = currentDepthMode.height;
+				// Color-mapped depth
+				{
+					DepthFrameData& frameData = framePtr->colorMappedDepthFrame.emplace();
+					frameData.width = currentDepthMode.width;
+					frameData.height = currentDepthMode.height;
 
-				// Convert to R16
-				std::size_t memSize = frameData.width * frameData.height * 2;
-				frameData.memory.resize(memSize);
-				freenect_map_depth_to_rgb(m_device, reinterpret_cast<std::uint8_t*>(frameMem), reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
+					// Convert to R16
+					std::size_t memSize = std::size_t(frameData.width) * frameData.height * 2;
+					frameData.memory.resize(memSize);
+					freenect_map_depth_to_rgb(m_device, reinterpret_cast<std::uint8_t*>(frameMem), reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
 
-				frameData.ptr.reset(reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
-				frameData.pitch = static_cast<std::uint32_t>(frameData.width * 2);
+					frameData.ptr.reset(reinterpret_cast<std::uint16_t*>(frameData.memory.data()));
+					frameData.pitch = static_cast<std::uint32_t>(frameData.width * 2);
+				}
 			}
 		}
 
@@ -215,6 +285,11 @@ void KinectFreenectDevice::ThreadFunc(std::condition_variable& cv, std::mutex& m
 
 	if (freenect_stop_video(m_device) != 0)
 		errorlog("failed to stop video");
+
+	// Make sure no late callback can reach our (about to be destroyed) userdata
+	freenect_set_depth_callback(m_device, nullptr);
+	freenect_set_video_callback(m_device, nullptr);
+	freenect_set_user(m_device, nullptr);
 
 	infolog("exiting thread");
 }
