@@ -237,10 +237,11 @@ void KinectSource::Update(float /*seconds*/)
 
 		m_lastFrameIndex = frameData->frameIndex;
 
-		bool isDepthColorMapped = frameData->colorMappedDepthFrame.has_value();
+		// Color-mapped depth (and body) frames are only meaningful for color sources, other sources use raw depth/body frames
+		bool isDepthColorMapped = (m_sourceType == SourceType::Color && frameData->colorMappedDepthFrame.has_value());
 		bool softwareDepthMapping = (!m_greenScreenSettings.gpuDepthMapping || m_greenScreenSettings.maxDirtyDepth > 0);
 
-		if ((m_greenScreenSettings.enabled && DoesRequireDepthFrame(m_greenScreenSettings.filterType) && !softwareDepthMapping && !isDepthColorMapped) || m_sourceType == SourceType::Depth)
+		if ((m_greenScreenSettings.enabled && DoesRequireDepthFrame(m_greenScreenSettings.filterType) && (!softwareDepthMapping || m_sourceType != SourceType::Color) && !isDepthColorMapped) || m_sourceType == SourceType::Depth)
 		{
 			if (!frameData->depthFrame)
 				return;
@@ -334,12 +335,16 @@ void KinectSource::Update(float /*seconds*/)
 		if (m_greenScreenSettings.enabled)
 		{
 			// All green screen types (except depth/dedicated) require body index texture
-			if (!softwareDepthMapping && DoesRequireBodyFrame(m_greenScreenSettings.filterType))
+			// (body frames are only mapped on CPU for color sources relying on a depth mapping frame)
+			bool cpuBodyMapping = (m_sourceType == SourceType::Color && softwareDepthMapping && !isDepthColorMapped);
+			if (!cpuBodyMapping && DoesRequireBodyFrame(m_greenScreenSettings.filterType))
 			{
-				if (!frameData->bodyIndexFrame)
+				// Devices without depth to color mapping (such as freenect) provide a color-mapped body frame for color sources
+				const std::optional<BodyIndexFrameData>& bodyFrame = (isDepthColorMapped && frameData->colorMappedBodyFrame) ? frameData->colorMappedBodyFrame : frameData->bodyIndexFrame;
+				if (!bodyFrame)
 					return;
 
-				const BodyIndexFrameData& bodyIndexFrame = *frameData->bodyIndexFrame;
+				const BodyIndexFrameData& bodyIndexFrame = *bodyFrame;
 				UpdateTexture(m_bodyIndexTexture, GS_R8, bodyIndexFrame.width, bodyIndexFrame.height, bodyIndexFrame.pitch, bodyIndexFrame.ptr.get());
 			}
 
